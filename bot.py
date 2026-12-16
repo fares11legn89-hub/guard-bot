@@ -12,38 +12,86 @@ from telegram.error import TelegramError
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("guard")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
-OWNER_ID = int(os.environ.get("OWNER_ID", "0"))          # حسابك عشان توصلك التنبيهات
-CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0"))      # اختياري: يقتصر على قناة وحدة
-THRESHOLD = float(os.environ.get("THRESHOLD", "0.5"))    # أقل = أحسّ (يحذف أكثر)
+OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
+CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0"))
+THRESHOLD = float(os.environ.get("THRESHOLD", "0.5"))
 
-# كلمات ممنوعة (كلمة كاملة). زوّد عليها اللي تبيه.
-BAD_WORDS = {
-    "سكس", "نيك", "porn", "porno", "xxx", "nude", "nudes", "onlyfans",
+EXACT_WORDS = {
+    "سكس", "سكسي", "كس", "كسي", "كسك", "كسها", "كسمك", "كسم", "زب", "زبي", "زبك",
+    "طيز", "طيزك", "بزاز", "بزازك", "xxx", "porn", "porno", "nude", "nudes",
+    "onlyfans", "hentai", "fuck", "fucking", "pussy", "dick", "whore", "slut",
 }
+
+STEM_WORDS = {
+    "نيك", "قحب", "قحبه", "شرموط", "شرموطه", "عاهر", "عاهره",
+    "منيوك", "متناك", "عرص", "ديوث",
+}
+
+PREFIX_CHARS = set("وفبلكساينت")
+SUFFIX_CHARS = set("كهيانتم")
 
 
 def normalize(text: str) -> str:
     text = text.lower()
-    text = re.sub(r"[\u064B-\u065F\u0640]", "", text)   # تشكيل وتطويل
+    text = re.sub(r"[\u064B-\u065F\u0640\u200b-\u200f]", "", text)
     text = re.sub("[إأآ]", "ا", text)
     text = text.replace("ى", "ي").replace("ة", "ه")
     return text
 
 
+def collapse(word: str) -> str:
+    return re.sub(r"(.)\1+", r"\1", word)
+
+
+_EXACT = {collapse(normalize(w)) for w in EXACT_WORDS}
+_STEMS = {collapse(normalize(w)) for w in STEM_WORDS}
+
+
+def _tokens(text: str) -> list[str]:
+    raw = re.findall(r"\w+", normalize(text))
+    merged, buf = [], ""
+    for t in raw:
+        if len(t) == 1:
+            buf += t
+        else:
+            if buf:
+                merged.append(buf)
+                buf = ""
+            merged.append(t)
+    if buf:
+        merged.append(buf)
+    return [collapse(t) for t in merged]
+
+
+def _stem_match(tok: str) -> bool:
+    for p in range(0, 3):
+        for s in range(0, 3):
+            if len(tok) - p - s < 3:
+                continue
+            if not set(tok[:p]) <= PREFIX_CHARS or not set(tok[len(tok) - s:] if s else "") <= SUFFIX_CHARS:
+                continue
+            if tok[p:len(tok) - s] in _STEMS:
+                return True
+    return False
+
+
 def has_bad_word(text: str) -> bool:
-    tokens = re.findall(r"\w+", normalize(text))
-    return any(t in BAD_WORDS for t in tokens)
+    for tok in _tokens(text):
+        if tok in _EXACT or _stem_match(tok):
+            return True
+    return False
 
 
 async def download(ctx: ContextTypes.DEFAULT_TYPE, file_id: str) -> bytes | None:
     try:
         f = await ctx.bot.get_file(file_id)
         return bytes(await f.download_as_bytearray())
-    except TelegramError as e:  # مثلاً الملف أكبر من 20MB
+    except TelegramError as e:
         log.warning("download failed: %s", e)
         return None
 
@@ -124,7 +172,7 @@ async def collect_inputs(msg, ctx) -> list[dict]:
     if media:
         data = await download(ctx, media.file_id)
         frames = await extract_frames(data) if data else []
-        if not frames and getattr(media, "thumbnail", None):   # فيديو كبير: نفحص الصورة المصغّرة
+        if not frames and getattr(media, "thumbnail", None):
             thumb = await download(ctx, media.thumbnail.file_id)
             frames = [thumb] if thumb else []
         for fr in frames:
@@ -176,7 +224,7 @@ async def handle(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 def main() -> None:
     app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(MessageHandler(filters.ChatType.CHANNEL, handle))  # يشمل الرسائل المعدّلة
+    app.add_handler(MessageHandler(filters.ChatType.CHANNEL, handle))
     app.run_polling(allowed_updates=["channel_post", "edited_channel_post"])
 
 
